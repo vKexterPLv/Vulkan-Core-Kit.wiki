@@ -1,4 +1,12 @@
+<div align="center">
+
 # Design
+
+Rules · status · honest caveats · roadmap
+
+</div>
+
+---
 
 ## Rules (strict)
 
