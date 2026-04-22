@@ -47,4 +47,4 @@ cd example
 build.bat
 ```
 
-Pick an example from the menu. See [[Build]](Build.md) for dependency setup.
+Pick an example from the menu. See [[Build]](Build) for dependency setup.

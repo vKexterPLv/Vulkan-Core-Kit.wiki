@@ -10,11 +10,11 @@ page name on the Wiki matches the filename here.
 
 If you want to be productive in ~60 minutes, follow this order:
 
-1. **[[Build]](Build.md)** — 5 min to install SDK / MinGW / GLFW drop and run `example/build.bat`.
-2. **[[Examples]](Examples.md) → RGBTriangle** — skim `main.cpp` + `App.h` + `App.cpp`. That's the whole onboarding surface for a triangle with live resize.
-3. **[[Core API]](Core-API.md)** — 15 min. Read the `VCK::Config` section; everything else is short per-class reference you can scan.
-4. **[[Execution Layer]](Execution-Layer.md) → HelloExample** — 15 min. This is where `FrameScheduler` takes over the per-frame dance.
-5. **[[VMM]](VMM.md)** — 10 min only when you need VMM (textures/meshes/GPU-only buffers) instead of raw `VulkanBuffer`/`VulkanImage`.
+1. **[[Build]](Build)** — 5 min to install SDK / MinGW / GLFW drop and run `example/build.bat`.
+2. **[[Examples]](Examples) → RGBTriangle** — skim `main.cpp` + `App.h` + `App.cpp`. That's the whole onboarding surface for a triangle with live resize.
+3. **[[Core API]](Core-API)** — 15 min. Read the `VCK::Config` section; everything else is short per-class reference you can scan.
+4. **[[Execution Layer]](Execution-Layer) → HelloExample** — 15 min. This is where `FrameScheduler` takes over the per-frame dance.
+5. **[[VMM]](VMM)** — 10 min only when you need VMM (textures/meshes/GPU-only buffers) instead of raw `VulkanBuffer`/`VulkanImage`.
 
 That's the whole library. The rest of this wiki is deep-dive reference.
 
@@ -22,13 +22,13 @@ That's the whole library. The rest of this wiki is deep-dive reference.
 
 | Page | Covers |
 |------|--------|
-| [[Core API]](Core-API.md)             | `VCK.h` — Context, Device, Swapchain, Pipeline, Command, Sync, Buffer, Image |
-| [[Expansion API]](Expansion-API.md)   | `VCKExpansion.h` — framebuffers, depth, samplers, textures, meshes, descriptors, mipmaps |
-| [[Execution Layer]](Execution-Layer.md) | `FrameScheduler`, `JobGraph`, `GpuSubmissionBatcher`, `BackpressureGovernor`, `TimelineSemaphore`, `DependencyToken`, `QueueSet`, `DebugTimeline` |
-| [[VMM]](VMM.md)                       | `VulkanMemoryManager` — persistent / transient / frame-buffered lifetimes, staging ring |
-| [[Examples]](Examples.md)             | Walk-through of the 9 runnable examples in `example/` |
-| [[Build]](Build.md)                   | Windows + MinGW + Vulkan SDK + GLFW setup, `build.bat` menu |
-| [[Design]](Design.md)                 | Design rules, status, caveats, roadmap |
+| [[Core API]](Core-API)             | `VCK.h` — Context, Device, Swapchain, Pipeline, Command, Sync, Buffer, Image |
+| [[Expansion API]](Expansion-API)   | `VCKExpansion.h` — framebuffers, depth, samplers, textures, meshes, descriptors, mipmaps |
+| [[Execution Layer]](Execution-Layer) | `FrameScheduler`, `JobGraph`, `GpuSubmissionBatcher`, `BackpressureGovernor`, `TimelineSemaphore`, `DependencyToken`, `QueueSet`, `DebugTimeline` |
+| [[VMM]](VMM)                       | `VulkanMemoryManager` — persistent / transient / frame-buffered lifetimes, staging ring |
+| [[Examples]](Examples)             | Walk-through of the 9 runnable examples in `example/` |
+| [[Build]](Build)                   | Windows + MinGW + Vulkan SDK + GLFW setup, `build.bat` menu |
+| [[Design]](Design)                 | Design rules, status, caveats, roadmap |
 
 ## Layer map
 
