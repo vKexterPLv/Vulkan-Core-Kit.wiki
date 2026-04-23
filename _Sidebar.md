@@ -14,6 +14,7 @@
 ### More
 
 - [Examples](Examples)
+- [Cookbook](Cookbook) — copy-paste recipes
 - [Design](Design) — 22 rules
 
 ---
