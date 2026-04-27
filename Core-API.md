@@ -14,6 +14,62 @@ Shutdown in strict reverse. Each class destroys only what it created (rule 2). E
 
 ---
 
+## `Config`
+
+Single struct passed to every `Initialize`. Each sub-struct only matters for its corresponding class — `Window` ignores `cfg.swapchain`, `VulkanCommand` reads `cfg.sync.framesInFlight`, etc.
+
+```cpp
+struct VCK::Config
+{
+    bool debug = false;
+
+    struct ContextCfg {
+        std::string              appName                  = "VCK App";
+        bool                     enableValidation         = true;
+        std::vector<const char*> extraInstanceLayers;
+        std::vector<const char*> extraInstanceExtensions;
+    } context;
+
+    struct DeviceCfg {
+        bool                     preferDiscreteGpu            = true;
+        std::vector<const char*> extraDeviceExtensions;
+        bool                     enableTimelineSemaphores     = true;
+        bool                     enableDedicatedComputeQueue  = true;
+        bool                     enableDedicatedTransferQueue = true;
+        bool                     enableBindless               = false;
+    } device;
+
+    struct RenderingCfg {
+        RenderingMode            mode = RenderingMode::Classic;
+    } rendering;
+
+    struct SwapchainCfg {
+        PresentMode              presentMode   = PresentMode::Mailbox;
+        uint32_t                 imageCount    = 0;
+        VkFormat                 surfaceFormat = VK_FORMAT_UNDEFINED;
+        VkSampleCountFlagBits    msaaSamples   = MSAA_AUTO;
+        VkFormat                 depthFormat   = VK_FORMAT_UNDEFINED;
+    } swapchain;
+
+    struct SyncCfg {
+        uint32_t                 framesInFlight = 2;
+    } sync;
+
+    struct AACfg {
+        AATechnique              technique             = AATechnique::Auto;
+        bool                     alphaToCoverage       = false;
+        bool                     sampleRateShading     = false;
+        float                    minSampleShading      = 0.2f;
+        bool                     forwardRenderer       = true;
+        bool                     supportsMotionVectors = false;
+    } aa;
+};
+```
+
+`cfg.debug` gates `Info` only — `Notice`, `Warn`, and `Error` always print (rule 14). `enableTimelineSemaphores`, `enableDedicatedComputeQueue`, and `enableDedicatedTransferQueue` default to `true` but fall back gracefully when the device doesn't expose them; the fallback is logged via `VCKLog::Notice`. `MSAA_AUTO` runs the 5-step detector at `Initialize` time — pin any `VK_SAMPLE_COUNT_*_BIT` to disable it. Full knob documentation: [Understanding cfg](Understanding-cfg).
+
+---
+
 ## `VCK::Window`
 
 What it owns: a `GLFWwindow*`, the resize / refresh callbacks, and the platform's required instance extensions list. One-shot GLFW init runs the first time `Create` is called.

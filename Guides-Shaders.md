@@ -131,12 +131,13 @@ Frame& f = scheduler.BeginFrame();
 CameraUBO cam{};
 cam.view = LookAt(eye, target, {0, 1, 0});
 cam.proj = Perspective(Radians(60.0f), aspect, 0.1f, 100.0f);
-camera.Write(sync.GetCurrentFrameIndex(), cam);
+// f.Slot() is the authoritative frame index when using FrameScheduler
+camera.Write(f.Slot(), cam);
 
 vkCmdBindPipeline(f.PrimaryCmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.GetPipeline());
 
 VkDescriptorSet sets[] = {
-    camera.GetSet(sync.GetCurrentFrameIndex()),
+    camera.GetSet(f.Slot()),
     imageSet,
 };
 vkCmdBindDescriptorSets(f.PrimaryCmd(), VK_PIPELINE_BIND_POINT_GRAPHICS,

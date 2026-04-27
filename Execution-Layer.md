@@ -214,9 +214,10 @@ while (!window.ShouldClose()) {
     // record into f.PrimaryCmd():
     //   vkCmdBeginRenderPass / draws / vkCmdEndRenderPass
 
-    f.QueueGraphics();                                   // batched submit
-    scheduler.DispatchJobs();                            // CPU jobs
-    scheduler.EndFrame();                                // FlushAll + advance
+    // Dispatch CPU jobs BEFORE queuing GPU work so they overlap
+    scheduler.DispatchJobs();                            // CPU jobs run while GPU records
+    f.QueueGraphics();                                   // queue the primary cmd
+    scheduler.EndFrame();                                // flush batcher, advance slot
 
     VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     VkSemaphore rf = f.RenderFinished();
