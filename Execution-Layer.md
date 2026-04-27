@@ -77,9 +77,9 @@ Collects N command buffers into one `vkQueueSubmit` per queue. Reduces driver ov
 
 ```cpp
 GpuSubmissionBatcher::SubmitInfo info;
-info.waitSemaphores   = { sync.GetImageAvailableSemaphore(slot) };
-info.waitStages       = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-info.signalSemaphores = { sync.GetRenderFinishedSemaphore(slot) };
+info.waitSem   = sync.GetImageAvailableSemaphore(slot);
+info.waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+info.signalSem = sync.GetRenderFinishedSemaphore(slot);
 
 f.Submissions().QueueGraphics(f.PrimaryCmd(), info);
 f.Submissions().QueueCompute (computeCmd);                 // no extra sync
@@ -88,7 +88,7 @@ f.Submissions().QueueTransfer(transferCmd);
 f.Submissions().FlushAll(sync.GetInFlightFence(slot));     // fires three vkQueueSubmits
 ```
 
-`FlushAll` collapses everything queued since the last flush into one submit per queue. The convenience overload `f.QueueGraphics(info)` is the same as `f.Submissions().QueueGraphics(f.PrimaryCmd(), info)`.
+`FlushAll` collapses everything queued since the last flush into one submit per queue. `SubmitInfo` carries one wait semaphore, one wait stage, and one signal semaphore — the common render-then-present case. The convenience overload `f.QueueGraphics(info)` is the same as `f.Submissions().QueueGraphics(f.PrimaryCmd(), info)`. The no-arg `f.QueueGraphics()` wires `ImageAvailable` → `RenderFinished` for you.
 
 ---
 
@@ -121,13 +121,27 @@ scheduler.DispatchJobs();   // calls jg.Execute(); blocks until everything ran
 
 ## `DebugTimeline`
 
-Append-only event log keyed by absolute frame number. Records `BeginFrame`, `EndFrame`, queue submits, and `HandleLiveResize` events. Thread-safe; cheap when `cfg.debug = false` (no formatting until `Dump`).
+Append-only span recorder keyed by absolute frame number. Opt-in: call `Initialize(true)` to start recording; every method is a cheap no-op when disabled (rule 19).
 
 ```cpp
-scheduler.Timeline().Dump(/*ostream=*/std::cout);   // human-readable
+DebugTimeline& dt = scheduler.Timeline();
+dt.Initialize(/*enabled=*/cfg.debug);
+
+uint64_t fn = scheduler.AbsoluteFrame();
+
+dt.BeginCpuSpan("RecordCmds", fn);
+//   ... record vkCmd* into f.PrimaryCmd() ...
+dt.EndCpuSpan("RecordCmds", fn);
+
+// Diagnose forced waits without instrumenting the source of the wait:
+dt.NoteStall("swapchain recreate", fn, /*durationUs=*/2500);
+
+// Dump to log (clears spans), or export Chrome-tracing JSON.
+dt.Dump();
+dt.DumpChromeTracing("/tmp/vck.trace.json");   // load in chrome://tracing or perfetto
 ```
 
-`HandleLiveResize` overloads in `VCKExecution.h` log a `Resize` event with old / new extent, so the timeline preserves the recreation event chain (rule 12 — explicit, observable).
+`HandleLiveResize` scheduler overloads write a span to the same timeline so the recreation event chain is observable (rule 12).
 
 ---
 
@@ -152,9 +166,9 @@ GpuSubmissionBatcher& subs = f.Submissions();
 f.QueueGraphics();                        // wires ia → rf around PrimaryCmd
 // or with custom info:
 GpuSubmissionBatcher::SubmitInfo info;
-info.waitSemaphores   = { ia };
-info.waitStages       = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
-info.signalSemaphores = { rf };
+info.waitSem   = ia;
+info.waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+info.signalSem = rf;
 f.QueueGraphics(info);
 ```
 
