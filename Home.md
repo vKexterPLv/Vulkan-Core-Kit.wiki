@@ -2,8 +2,9 @@
 
 # VCK &nbsp;·&nbsp; Vulkan Core Kit
 
-**Tiny, honest, zero-magic Vulkan layer for Windows / Linux / macOS.**
-A layer you *opt into*, never one that takes over.
+**One header. You write the renderer. VCK shuts up about everything else.**
+
+Cross-platform Vulkan layer (Windows / Linux / macOS) you opt into per-feature. Not an engine, not a framework.
 
 [![Windows build](https://github.com/vKexterPLv/VCK/actions/workflows/build.yml/badge.svg?branch=VCK)](https://github.com/vKexterPLv/VCK/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/vKexterPLv/VCK/blob/VCK/LICENSE)
