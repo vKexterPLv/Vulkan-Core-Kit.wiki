@@ -1,227 +1,262 @@
-<div align="center">
-
 # Execution Layer
 
-FrameScheduler · JobGraph · GpuSubmissionBatcher · BackpressureGovernor · TimelineSemaphore
+Optional. Skip the whole layer and drive `VulkanSync` + `VulkanCommand` by hand if you prefer — every uninitialised module costs zero (rule 19). When you opt in, you get a frame loop, a CPU job graph, batched `vkQueueSubmit`, and a debug timeline.
 
-</div>
+Header source of truth: [`layers/execution/VCKExecution.h`](https://github.com/vKexterPLv/Vulkan-Core-Kit/blob/VCK/layers/execution/VCKExecution.h).
 
----
-
-Entirely optional. If you just want core VCK and want to drive `VulkanSync` +
-`VulkanCommand` yourself, skip this page. Everything here composes on top of
-the core and does not modify it.
+The scheduler never calls `vkAcquireNextImageKHR` or `vkQueuePresentKHR` (rule 7). The user owns the frame.
 
 ---
 
-## FrameScheduler + FramePolicy
+## `FramePolicy`
+
+Three policies. Pick one at scheduler init.
+
+| Policy | Behaviour | When to use |
+|---|---|---|
+| `Lockstep` | CPU waits for GPU every frame. Deterministic, slow. | Profiling / capture. Reproducible bug repros. |
+| `Pipelined` | CPU N+1, GPU N. Standard double-buffering. **Default.** | Almost always this. |
+| `AsyncMax` | CPU may run up to `cfg.asyncMaxLag` frames ahead. Needs `BackpressureGovernor`. | Latency-tolerant pipelines (offline rendering, video encode). |
 
 ```cpp
-VCK::FrameScheduler sched;
-VCK::FrameScheduler::Config cfg;
-cfg.policy         = VCK::FramePolicy::Pipelined;   // default
-cfg.asyncMaxLag    = 2;                             // only for AsyncMax
-cfg.enableTimeline = true;                          // DebugTimeline on
-cfg.jobWorkers     = 0;                             // 0 → hardware_concurrency
-
-sched.Initialize(dev, cmd, sync, cfg);
+FrameScheduler::Config cfg;
+cfg.policy      = FramePolicy::Pipelined;   // default
+cfg.asyncMaxLag = 2;                        // only matters for AsyncMax
 ```
 
-Three policies:
+Decision guide: default to `Pipelined` until measurement says otherwise. `Lockstep` is for the debugger. `AsyncMax` is for when the GPU is the bottleneck and you can buffer more frames of input without it being noticeable.
 
-| Policy       | Behaviour | Use case |
-|--------------|-----------|----------|
-| `Lockstep`   | CPU waits for GPU every frame. `EndFrame` blocks on the fence. | Debugging, deterministic captures. |
-| `Pipelined`  | Standard double-buffering. CPU records frame N+1 while GPU executes N. Default. | Real apps. |
-| `AsyncMax`   | CPU may run up to `asyncMaxLag` frames ahead. `BeginFrame` stalls the CPU only if the lag exceeds the cap. | Bursty CPU, high-throughput pipelines. |
+---
 
-### Frame loop
+## `TimelineSemaphore`
+
+Wrapper over `VK_KHR_timeline_semaphore`. A 64-bit monotonic counter signalled by the GPU and waitable from CPU or another submit. Replaces fences + binary semaphores for cross-queue ordering.
 
 ```cpp
-VCK::Frame& f = sched.BeginFrame();
+if (device.HasTimelineSemaphores()) {
+    TimelineSemaphore ts;
+    ts.Initialize(device, /*initialValue=*/0);
 
-// 1. schedule CPU work
-f.Jobs().Add("cull",     [&]{ Cull(scene, visible);     });
-f.Jobs().Add("animate",  [&]{ TickAnimations(scene, dt); });
-auto build = f.Jobs().Add("build-cmds",
-                          [&]{ RecordDrawsToSecondaryCmd(...); });
-sched.DispatchJobs();                      // blocks until CPU jobs done
+    uint64_t now = ts.LastSignaledValue();
+    bool ok      = ts.Wait(/*value=*/42);          // CPU waits up to UINT64_MAX ns
+    ts.Signal(43);                                 // host-side signal (rare)
 
-// 2. record the primary cmd
-vkCmdBeginRenderPass(f.PrimaryCmd(), ...);
-// ... render ...
-vkCmdEndRenderPass(f.PrimaryCmd());
-
-// 3. queue GPU submits (graphics / compute / transfer) via the batcher
-VCK::GpuSubmissionBatcher::SubmitInfo si;
-si.waitSem   = f.ImageAvailable();
-si.waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-si.signalSem = f.RenderFinished();
-f.Submissions().QueueGraphics(f.PrimaryCmd(), si);
-
-sched.EndFrame();   // flushes batches, hands the fence to the graphics queue
-```
-
-### What the scheduler does
-
-- Advances an absolute monotonic frame counter (`sched.AbsoluteFrame()`).
-- Waits on the slot's `VulkanSync` in-flight fence before reuse
-  (Pipelined + Lockstep).
-- Runs the backpressure governor (AsyncMax only).
-- Resets `VulkanCommand`'s per-slot command buffer and begins recording.
-- Flushes the submission batcher at `EndFrame`, handing the in-flight fence
-  to the graphics queue so the next cycle can wait on it.
-- Records CPU / stall spans into `DebugTimeline` if enabled.
-
-### What the scheduler does **not** do
-
-- `vkAcquireNextImageKHR` / `vkQueuePresentKHR` — remain the caller's problem
-  (different semaphore semantics, swapchain-out-of-date handling).
-- Own any core object. It borrows `VulkanDevice`, `VulkanCommand`, `VulkanSync`
-  by reference.
-
-## JobGraph
-
-Minimal CPU task graph. `std::thread` workers + mutex + condvar + atomic
-pending-deps counter. Correct baseline; swap for fibres / work-stealing later
-without changing the surface.
-
-```cpp
-auto& jg = f.Jobs();
-
-auto a = jg.Add("physics",   [&]{ StepPhysics(dt);       });
-auto b = jg.Add("animation", [&]{ TickSkeletalAnims(dt); });
-auto c = jg.Add("culling",   [&]{ Cull(scene, visible);  });
-
-// Build command buffers only after simulation and culling finish
-jg.Add("record-cmds", [&]{ RecordDraws(visible); }, { a, b, c });
-
-sched.DispatchJobs();   // kicks the graph, blocks until everything done
-```
-
-- `Add` returns a `JobId` you can pass as a dependency to a later `Add`.
-- `Reset()` is called automatically at `BeginFrame`.
-- No global ordering — jobs with no dependency run in parallel on whichever
-  workers are free.
-
-## GpuSubmissionBatcher
-
-Each frame the batcher collects `VkCommandBuffer` submissions into three
-buckets (graphics / compute / transfer) and flushes once at `EndFrame`. One
-`vkQueueSubmit` per queue per frame — no per-draw submission overhead.
-
-```cpp
-VCK::GpuSubmissionBatcher::SubmitInfo gi;
-gi.waitSem   = f.ImageAvailable();
-gi.waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-gi.signalSem = f.RenderFinished();
-
-f.Submissions().QueueTransfer(uploadCmd);             // e.g. staging
-f.Submissions().QueueCompute (cullDispatchCmd);       // GPU culling
-f.Submissions().QueueGraphics(primary, gi);           // render
-// sched.EndFrame() calls FlushAll() — graphics gets the in-flight fence.
-```
-
-Flush order is Transfer → Compute → Graphics, so later stages can depend on
-earlier work via their own semaphores.
-
-## BackpressureGovernor
-
-Active only for `FramePolicy::AsyncMax`. Tracks CPU-frame vs. GPU-frame
-counters and makes `BeginFrame` wait if the CPU is more than `asyncMaxLag`
-frames ahead.
-
-```cpp
-auto& gov = sched.Governor();
-if (gov.Lag() > 3)
-    LogVk("CPU is " + std::to_string(gov.Lag()) + " frames ahead of GPU");
-```
-
-GPU retirement is inferred opportunistically from per-slot fence status
-(`vkGetFenceStatus`) in `BeginFrame`, so this is cheap and non-blocking.
-
-### framesInFlight and asyncMaxLag
-
-`FrameScheduler` reads the runtime `framesInFlight` from `VulkanSync`
-(set via `Config::sync.framesInFlight` — see [Core API](Core-API))
-and passes it into `BackpressureGovernor::Initialize`. The governor clamps
-`asyncMaxLag` to `framesInFlight` with a logged warning if you asked for
-more — deeper pipelining needs `VK_KHR_timeline_semaphore` (see
-`TimelineSemaphore` below).
-
-## TimelineSemaphore & DependencyToken
-
-Thin wrapper over `VK_KHR_timeline_semaphore`:
-
-```cpp
-VCK::TimelineSemaphore uploadsDone;
-if (!uploadsDone.Initialize(dev, /*initial=*/0))
-{
-    VCKLog::Notice("TimelineSemaphore",
-                   "feature not enabled — use VulkanSync fences instead");
+    ts.Shutdown();
 }
-
-// Producer (GPU-side): submit with pSignalSemaphores = { uploadsDone.Handle() }
-//                      and a VkTimelineSemaphoreSubmitInfo carrying value N.
-
-// Consumer:
-VCK::DependencyToken tok{ &uploadsDone, /*value=*/N };
-tok.WaitHost(/*timeoutNs=*/1'000'000);   // CPU blocks until value >= N
 ```
 
-`DependencyToken` is a `(sem*, value)` pair passed between systems. Invalid
-tokens are a no-op on wait, which keeps call sites uniform whether the
-producer ran or not.
+Always check `device.HasTimelineSemaphores()` first. `Initialize` returns `false` if the feature isn't enabled — fall back to `VulkanSync`'s binary fences.
 
-> **Status (v0.3):** `VulkanDevice::Initialize` now enables
-> `VK_KHR_timeline_semaphore` when the adapter supports it (Vulkan 1.2+, i.e.
-> every modern desktop GPU). `VulkanDevice::HasTimelineSemaphores()` reports
-> the capability. `FrameScheduler` automatically uses a single per-scheduler
-> timeline for frame retirement when the feature is available and falls back
-> to per-slot `VkFence` waits when it isn't. Both paths are exposed:
-> `FrameScheduler::FrameTimeline()` returns the scheduler's own timeline,
-> and `FrameScheduler::SlotToken(slot)` returns a `DependencyToken`
-> bound to the slot's last signalled value.
+---
 
-## QueueSet
+## `DependencyToken`
+
+A `(TimelineSemaphore*, uint64_t)` pair. Produced by whoever submits GPU work; consumed by whoever needs to wait. Invalid tokens are a no-op on wait, so hot paths don't have to check whether a producer ran.
 
 ```cpp
-auto& qs = sched.Queues();
-VkQueue g = qs.Graphics();
-VkQueue c = qs.Compute();    // may alias Graphics
-VkQueue t = qs.Transfer();   // may alias Graphics
-if (qs.HasDedicatedTransfer()) { /* real async uploads */ }
+DependencyToken tok = scheduler.SlotToken(slot);   // resolves when slot's gfx retires
+
+if (tok.WaitHost(/*timeoutNs=*/16'000'000)) {
+    // GPU finished slot's frame
+}
 ```
 
-**Status (v0.3):** `VulkanDevice::FindQueueFamilies` now picks a dedicated
-compute-only family and a dedicated transfer-only family when the vendor
-exposes them (AMD / NVIDIA almost always; Intel often does not).
-`QueueSet::Compute()` / `QueueSet::Transfer()` return the dedicated
-`VkQueue`s; fallback to the graphics queue still happens when separate
-families aren't available and is logged via `VCKLog::Notice("Device", ...)`.
+Used by `JobGraph` to express "compute job depends on graphics frame N".
 
-Thread safety follows rule 18: different `VkQueue`s are independent
-external-sync scopes, so graphics + compute + transfer submits from
-separate threads are safe as long as each `VkQueue` is only touched by one
-thread at a time. VMM staging (v0.3) uses `Transfer()` with release/acquire
-ownership barriers against `Graphics()` when the families differ.
+---
 
-## DebugTimeline
+## `QueueSet`
 
-Plain-text span recorder. Enable via
-`FrameScheduler::Config::enableTimeline = true`. When disabled every method
-is a cheap no-op (rule 19, zero cost for unused features).
+Bundle of the four queues VCK knows about: graphics, present, compute, transfer. `FrameScheduler` owns one and exposes it via `scheduler.Queues()`. Compute / transfer alias graphics on hardware without dedicated families (rule 1: no surprises — VCK logs which alias happened via `VCKLog::Notice("QueueSet", ...)`).
+
+---
+
+## `GpuSubmissionBatcher`
+
+Collects N command buffers into one `vkQueueSubmit` per queue. Reduces driver overhead and lets the scheduler wire frame semaphores in one place.
 
 ```cpp
-auto& tl = sched.Timeline();
-tl.BeginCpuSpan("cull", f.Absolute());
-Cull(scene, visible);
-tl.EndCpuSpan("cull", f.Absolute());
+GpuSubmissionBatcher::SubmitInfo info;
+info.waitSemaphores   = { sync.GetImageAvailableSemaphore(slot) };
+info.waitStages       = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
+info.signalSemaphores = { sync.GetRenderFinishedSemaphore(slot) };
 
-// later:
-tl.Dump();                              // plain text into VCKLog
-tl.DumpChromeTracing("frame.json");     // chrome://tracing / Perfetto (v0.2.1)
+f.Submissions().QueueGraphics(f.PrimaryCmd(), info);
+f.Submissions().QueueCompute (computeCmd);                 // no extra sync
+f.Submissions().QueueTransfer(transferCmd);
+
+f.Submissions().FlushAll(sync.GetInFlightFence(slot));     // fires three vkQueueSubmits
 ```
 
-The scheduler itself records `frame`, `jobs`, `fence-wait`, and
-`backpressure` spans automatically.
+`FlushAll` collapses everything queued since the last flush into one submit per queue. The convenience overload `f.QueueGraphics(info)` is the same as `f.Submissions().QueueGraphics(f.PrimaryCmd(), info)`.
+
+---
+
+## `BackpressureGovernor`
+
+Tracks how far CPU is ahead of GPU and stalls when policy says so. `Lockstep` stalls every frame; `Pipelined` allows one frame ahead; `AsyncMax` allows up to `cfg.asyncMaxLag`. Read `scheduler.Governor().Policy()` / `LastRetiredFrame()` for diagnostics.
+
+You don't call this directly — `BeginFrame` / `EndFrame` consult it.
+
+---
+
+## `JobGraph`
+
+Per-frame CPU job graph. Submit work that runs on the worker pool sized by `cfg.jobWorkers` (defaults to `hardware_concurrency`). Drained at `EndFrame`.
+
+```cpp
+JobGraph& jg = f.Jobs();
+
+JobGraph::JobId a = jg.Add("UpdateAnimations", []{ /* ... */ });
+JobGraph::JobId b = jg.Add("CullScene",        []{ /* ... */ }, { a });
+JobGraph::JobId c = jg.Add("RecordSecondary",  []{ /* ... */ }, { b });
+
+scheduler.DispatchJobs();   // calls jg.Execute(); blocks until everything ran
+// ... record GPU work in main thread, consuming b/c outputs ...
+```
+
+`scheduler.DispatchJobs()` runs the per-frame graph and returns when the graph is drained. `Reset()` is called for you at the next `BeginFrame`.
+
+---
+
+## `DebugTimeline`
+
+Append-only event log keyed by absolute frame number. Records `BeginFrame`, `EndFrame`, queue submits, and `HandleLiveResize` events. Thread-safe; cheap when `cfg.debug = false` (no formatting until `Dump`).
+
+```cpp
+scheduler.Timeline().Dump(/*ostream=*/std::cout);   // human-readable
+```
+
+`HandleLiveResize` overloads in `VCKExecution.h` log a `Resize` event with old / new extent, so the timeline preserves the recreation event chain (rule 12 — explicit, observable).
+
+---
+
+## `Frame`
+
+Lightweight handle returned by `scheduler.BeginFrame()`. Lifetime: `BeginFrame` → `EndFrame`. Don't keep references past `EndFrame`.
+
+```cpp
+Frame& f = scheduler.BeginFrame();
+
+uint32_t        slot = f.Slot();          // 0 .. MAX_FRAMES_IN_FLIGHT-1
+uint64_t        abs  = f.Absolute();      // monotonic frame counter
+FramePolicy     pol  = f.Policy();
+VkFence         fnc  = f.Fence();
+VkSemaphore     ia   = f.ImageAvailable();
+VkSemaphore     rf   = f.RenderFinished();
+VkCommandBuffer cb   = f.PrimaryCmd();    // already in BeginRecording state
+JobGraph&       jobs = f.Jobs();
+GpuSubmissionBatcher& subs = f.Submissions();
+
+// record vkCmd* against cb, then:
+f.QueueGraphics();                        // wires ia → rf around PrimaryCmd
+// or with custom info:
+GpuSubmissionBatcher::SubmitInfo info;
+info.waitSemaphores   = { ia };
+info.waitStages       = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
+info.signalSemaphores = { rf };
+f.QueueGraphics(info);
+```
+
+---
+
+## `FrameScheduler`
+
+Owns the per-slot frame state. Composes on top of core; doesn't touch `VulkanCommand` / `VulkanSync` internals — borrows them.
+
+### Init
+
+```cpp
+FrameScheduler scheduler;
+
+FrameScheduler::Config cfg;
+cfg.policy         = FramePolicy::Pipelined;
+cfg.asyncMaxLag    = 2;
+cfg.enableTimeline = device.HasTimelineSemaphores();
+cfg.jobWorkers     = 0;   // 0 → hardware_concurrency
+
+scheduler.Initialize(device, command, sync, cfg);
+```
+
+### Frame loop (rule 7 — user owns Acquire / Present)
+
+```cpp
+while (!window.ShouldClose()) {
+    window.PollEvents();
+
+    VCK::HandleLiveResize(window, swapchain, framebuffers, pipeline, scheduler);
+
+    Frame& f = scheduler.BeginFrame();
+
+    uint32_t imageIndex = 0;
+    VkResult acq = vkAcquireNextImageKHR(device.GetDevice(),
+                                         swapchain.GetSwapchain(),
+                                         UINT64_MAX,
+                                         f.ImageAvailable(),
+                                         VK_NULL_HANDLE,
+                                         &imageIndex);
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) { /* recreate path */ continue; }
+
+    // record into f.PrimaryCmd():
+    //   vkCmdBeginRenderPass / draws / vkCmdEndRenderPass
+
+    f.QueueGraphics();                                   // batched submit
+    scheduler.DispatchJobs();                            // CPU jobs
+    scheduler.EndFrame();                                // FlushAll + advance
+
+    VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    VkSemaphore rf = f.RenderFinished();
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores    = &rf;
+    pi.swapchainCount     = 1;
+    VkSwapchainKHR sc     = swapchain.GetSwapchain();
+    pi.pSwapchains        = &sc;
+    pi.pImageIndices      = &imageIndex;
+    vkQueuePresentKHR(device.GetPresentQueue(), &pi);
+}
+```
+
+### Shutdown
+
+```cpp
+vkDeviceWaitIdle(device.GetDevice());     // ONLY at shutdown (rule 4)
+scheduler.Shutdown();
+```
+
+### `DrainInFlight`
+
+Waits every slot's most-recent submit to retire without `vkDeviceWaitIdle`. Used by the scheduler-aware `HandleLiveResize` so dedicated compute / transfer queues keep moving across a resize event. Safe between frames; no-op while `InFrame()`.
+
+```cpp
+scheduler.DrainInFlight();              // sched waits its own slots only
+swapchain.Recreate(w, h, /*drainedExternally=*/true);
+framebuffers.Recreate(pipeline);
+```
+
+`HandleLiveResize(window, swapchain, framebuffers, pipeline, scheduler)` does that sequence for you.
+
+### Accessors
+
+```cpp
+uint64_t              n      = scheduler.AbsoluteFrame();
+uint32_t              slot   = scheduler.CurrentSlot();
+FramePolicy           pol    = scheduler.Policy();
+uint64_t              ret    = scheduler.LastRetiredFrame();
+bool                  in     = scheduler.InFrame();
+
+QueueSet&             qs     = scheduler.Queues();
+GpuSubmissionBatcher& subs   = scheduler.Submissions();
+BackpressureGovernor& gov    = scheduler.Governor();
+DebugTimeline&        timl   = scheduler.Timeline();
+TimelineSemaphore&    ts     = scheduler.FrameTimeline();   // valid only when enableTimeline + device support
+DependencyToken       tok    = scheduler.SlotToken(slot);
+const auto&           cfgRef = scheduler.Cfg();
+```
+
+---
+
+## What's next
+
+- [VMM](VMM) — the third optional layer
+- [Cookbook](Cookbook) — recipes that use the scheduler
+- [Examples](Examples) — `JobGraphExample`, `SubmissionBatchingExample`, `TimelineExample`, `SchedulerPolicyExample`
